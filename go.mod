@@ -3,6 +3,7 @@ module github.com/ArunGautham-Soundarrajan/voiceorch
 go 1.26.5
 
 require (
+	github.com/gen2brain/malgo v0.11.25
 	github.com/gopxl/beep v1.4.1
 	github.com/joho/godotenv v1.5.1
 )

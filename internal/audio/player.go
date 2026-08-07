@@ -1,3 +1,5 @@
+// Package audio provides interface to play audio through systems default speaker
+// and uses mic to capture the audio
 package audio
 
 import (
@@ -21,7 +23,6 @@ func NewPlayer() *Player {
 }
 
 func (p *Player) Play(ctx context.Context, audio io.ReadCloser) error {
-
 	defer audio.Close()
 	streamer, format, err := mp3.Decode(audio)
 	if err != nil {
