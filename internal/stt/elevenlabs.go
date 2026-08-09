@@ -3,6 +3,7 @@ package stt
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"mime/multipart"
@@ -16,6 +17,10 @@ type ElevenlabsSTT struct {
 	modelID     string
 
 	client *http.Client
+}
+
+type elevenlabsSTTResponse struct {
+	Text string `json:"text"`
 }
 
 func NewElevenlabsSTT(apiKey string, apiEndPoint string, modelID string) *ElevenlabsSTT {
@@ -72,5 +77,11 @@ func (s *ElevenlabsSTT) Transcribe(ctx context.Context, audioStream []byte) (str
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("elevenlabs returned %d: %s", resp.StatusCode, respBody)
 	}
-	return string(respBody), nil
+
+	var res elevenlabsSTTResponse
+	err = json.Unmarshal(respBody, &res)
+	if err != nil {
+		return "", fmt.Errorf("unmarshalling res: %w", err)
+	}
+	return res.Text, nil
 }
