@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
+	"time"
 )
 
 type AdkAgent struct {
@@ -31,6 +33,21 @@ type adkPart struct {
 type adkContent struct {
 	Role  string    `json:"role"`
 	Parts []adkPart `json:"parts"`
+}
+
+// adkEvent is one element of the array returned by /run. Only content is needed.
+type adkEvent struct {
+	Content adkContent `json:"content"`
+}
+
+func NewAdkAgentFactory(baseURL, appName, userID string) *AdkAgentFactory {
+	return &AdkAgentFactory{
+		userID:  userID,
+		appName: appName,
+		baseURL: baseURL,
+		// /run is a plain request/response, so an overall timeout is fine here.
+		client: &http.Client{Timeout: 60 * time.Second},
+	}
 }
 
 func (a *AdkAgentFactory) NewSession(ctx context.Context, sessionID string) (Agent, error) {
@@ -93,7 +110,31 @@ func (a *AdkAgent) Invoke(ctx context.Context, text string) (string, error) {
 	}
 
 	defer resp.Body.Close()
-	b, _ := io.ReadAll(resp.Body)
-	fmt.Println(string(b))
-	return "", nil
+
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(resp.Body)
+		return "", fmt.Errorf("agent returned %d: %s", resp.StatusCode, b)
+	}
+
+	var events []adkEvent
+	if err := json.NewDecoder(resp.Body).Decode(&events); err != nil {
+		return "", fmt.Errorf("decoding agent response: %w", err)
+	}
+
+	// The reply is the text of the last event that has any; earlier events
+	// can be tool calls or have no content at all.
+	var reply string
+	for _, ev := range events {
+		var sb strings.Builder
+		for _, p := range ev.Content.Parts {
+			sb.WriteString(p.Text)
+		}
+		if sb.Len() > 0 {
+			reply = sb.String()
+		}
+	}
+	if reply == "" {
+		return "", fmt.Errorf("agent returned no text in %d events", len(events))
+	}
+	return reply, nil
 }

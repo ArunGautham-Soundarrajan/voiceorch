@@ -17,10 +17,14 @@ type ElevenLabsProvider struct {
 }
 
 func NewElevenLabsProvider(voiceID, apiKey string) *ElevenLabsProvider {
+
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.TLSHandshakeTimeout = 3 * time.Second
+	transport.ResponseHeaderTimeout = 15 * time.Second
 	return &ElevenLabsProvider{
 		apiKey:  apiKey,
 		voiceID: voiceID,
-		client:  &http.Client{Timeout: 30 * time.Second},
+		client:  &http.Client{Transport: transport},
 	}
 }
 func (e *ElevenLabsProvider) Synthesize(ctx context.Context, text string) (io.ReadCloser, error) {
