@@ -22,8 +22,6 @@ func main() {
 	key := os.Getenv("VOICE_API_KEY")
 
 	voiceID := os.Getenv("VOICE_ID")
-	modelID := os.Getenv("MODEL_ID")
-	sttEndpoint := os.Getenv("STTENDPOINT")
 
 	agentURL := os.Getenv("AGENT_URL")
 	if agentURL == "" {
@@ -35,11 +33,10 @@ func main() {
 	}
 
 	// initialise all the services
-	transcriber := stt.NewElevenlabsSTT(key, sttEndpoint, modelID)
+	transcriber := stt.NewElevenlabsSTT(key)
 	synth := tts.NewElevenLabsProvider(voiceID, key)
 	agents := llm.NewAdkAgentFactory(agentURL, agentApp, "u_local")
 	player := audio.NewPlayer()
-	mic := audio.NewMic()
 
 	ctx := context.Background()
 
@@ -49,25 +46,38 @@ func main() {
 		log.Fatalf("creating agent session: %v", err)
 	}
 
-	// capturing audio
-	recordCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	// capturing audio; listening gets its own context so that stopping it
+	// doesn't cancel the agent, TTS and player calls below
+	listenCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	log.Println("recording for 5 seconds, speak into the mic...")
-	pcm, err := mic.Capture(recordCtx)
+	log.Println("listening, speak into the mic...")
+	chunk, err := audio.NewMic().Capture(listenCtx)
 	if err != nil {
 		log.Fatalf("capture failed: %v", err)
 	}
-	log.Printf("captured %d bytes", len(pcm))
 
 	// transcribing audioStream
-	transcript, err := transcriber.Transcribe(ctx, pcm)
+	transcript, err := transcriber.Stream(listenCtx, chunk)
 	if err != nil {
 		log.Fatalf("transcribing audioStream: %v", err)
 	}
-	log.Printf("you said: %q", transcript)
+
+	var finalTranscript string
+	for events := range transcript {
+		log.Printf("you said: %v", events)
+		if events.Final {
+			finalTranscript = events.Text
+			cancel() // stop the mic and STT
+			break    // the turn is over, go answer
+		}
+	}
+	if finalTranscript == "" {
+		log.Println("heard nothing, exiting")
+		return
+	}
 
 	// asking the agent
-	reply, err := agent.Invoke(ctx, transcript)
+	reply, err := agent.Invoke(ctx, finalTranscript)
 	if err != nil {
 		log.Fatalf("asking agent: %v", err)
 	}

@@ -27,7 +27,8 @@ type AdkAgentFactory struct {
 }
 
 type adkPart struct {
-	Text string `json:"text,omitempty"`
+	Text    string `json:"text,omitempty"`
+	Thought bool   `json:"thought,omitempty"` // true for the model's reasoning
 }
 
 type adkContent struct {
@@ -127,6 +128,9 @@ func (a *AdkAgent) Invoke(ctx context.Context, text string) (string, error) {
 	for _, ev := range events {
 		var sb strings.Builder
 		for _, p := range ev.Content.Parts {
+			if p.Thought {
+				continue // never speak the reasoning
+			}
 			sb.WriteString(p.Text)
 		}
 		if sb.Len() > 0 {

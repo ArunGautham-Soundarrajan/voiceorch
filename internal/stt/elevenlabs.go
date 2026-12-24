@@ -1,87 +1,145 @@
 package stt
 
 import (
-	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"io"
-	"mime/multipart"
-	"net/http"
-	"time"
+	"log"
+
+	elevenlabs "github.com/elevenlabs/elevenlabs-go"
+	elevenlabsclient "github.com/elevenlabs/elevenlabs-go/client"
+	"github.com/elevenlabs/elevenlabs-go/core"
+	"github.com/elevenlabs/elevenlabs-go/option"
+	sttclient "github.com/elevenlabs/elevenlabs-go/speechtotext/client"
+	"github.com/elevenlabs/elevenlabs-go/types"
+)
+
+const (
+	audioFormat = "pcm_16000" // must match the mic: 16kHz, 16-bit, mono
+
+	// How long you have to be quiet before the turn ends. Lower is snappier,
+	// but too low cuts you off mid-sentence.
+	silenceThresholdSecs = 0.6
 )
 
 type ElevenlabsSTT struct {
-	apiKey      string
-	apiEndPoint string
-	modelID     string
-
-	client *http.Client
+	client *elevenlabsclient.Client
 }
 
-type elevenlabsSTTResponse struct {
-	Text string `json:"text"`
-}
-
-func NewElevenlabsSTT(apiKey string, apiEndPoint string, modelID string) *ElevenlabsSTT {
+func NewElevenlabsSTT(apiKey string) *ElevenlabsSTT {
 	return &ElevenlabsSTT{
-		apiKey:      apiKey,
-		apiEndPoint: apiEndPoint,
-		modelID:     modelID,
-		client:      &http.Client{Timeout: time.Second * 30},
+		client: elevenlabsclient.NewClient(option.WithApiKey(elevenlabs.String(apiKey))),
 	}
 }
 
-func (s *ElevenlabsSTT) Transcribe(ctx context.Context, audioStream []byte) (string, error) {
-	var body bytes.Buffer
-	w := multipart.NewWriter(&body)
-
-	fw, err := w.CreateFormFile("file", "audio.raw")
+func (s *ElevenlabsSTT) Stream(ctx context.Context, audio <-chan []byte) (<-chan Event, error) {
+	socket, err := s.client.SpeechToText.Realtime(ctx, &sttclient.SpeechToTextConnectRequest{
+		ModelId:                 types.SpeechToTextRealtimeModelIdScribeV2Realtime,
+		AudioFormat:             elevenlabs.String(audioFormat),
+		CommitStrategy:          types.SpeechToTextRealtimeCommitStrategyVad.Ptr(),
+		VadSilenceThresholdSecs: elevenlabs.Float64(silenceThresholdSecs),
+	}, option.WithoutWebSocketReconnect())
 	if err != nil {
-		return "", fmt.Errorf("create file: %w", err)
+		return nil, fmt.Errorf("connecting to realtime stt: %w", err)
 	}
 
-	if _, err := fw.Write(audioStream); err != nil {
-		return "", fmt.Errorf("writing audioStream: %w", err)
-	}
+	// Cancelling this stops both goroutines below, whichever side fails first.
+	ctx, cancel := context.WithCancel(ctx)
 
-	if err := w.WriteField("model_id", s.modelID); err != nil {
-		return "", fmt.Errorf("writing modelID: %w", err)
-	}
-	if err := w.WriteField("file_format", "pcm_s16le_16"); err != nil {
-		return "", fmt.Errorf("writing file_format: %w", err)
-	}
+	// The SDK runs handlers one at a time and OnDisconnected comes last, so it
+	// is safe for that handler to close incoming.
+	incoming := make(chan Event)
 
-	if err := w.Close(); err != nil {
-		return "", fmt.Errorf("closing multipart: %w", err)
-	}
-	req, err := http.NewRequestWithContext(ctx, "POST", s.apiEndPoint, &body)
-	if err != nil {
-		return "", fmt.Errorf("creating request: %w", err)
-	}
+	socket.OnReceiveTranscription(func(msg *types.ReceiveTranscription) {
+		var ev Event
+		switch {
+		case msg.GetPartialTranscript() != nil:
+			ev = Event{Text: msg.GetPartialTranscript().Text}
+		case msg.GetCommittedTranscript() != nil:
+			ev = Event{Text: msg.GetCommittedTranscript().Text, Final: true}
+		case msg.GetSessionStarted() != nil:
+			return
+		default:
+			// API errors (auth, quota, bad request...) arrive here, not in OnError.
+			raw, _ := json.Marshal(msg)
+			log.Printf("stt: %s", raw)
+			return
+		}
+		if ev.Text == "" {
+			return
+		}
+		select {
+		case incoming <- ev:
+		case <-ctx.Done():
+		}
+	})
+	socket.OnUnknown(func(raw json.RawMessage) {
+		log.Printf("stt: unknown message: %s", raw)
+	})
+	socket.OnError(func(err error) {
+		log.Printf("stt: socket error: %v", err)
+	})
+	socket.OnDisconnected(func(reason core.DisconnectReason) {
+		if ctx.Err() == nil { // not caused by us shutting down
+			log.Printf("stt: disconnected: code=%d reason=%q err=%v", reason.Code, reason.Reason, reason.Err)
+		}
+		close(incoming)
+	})
+	socket.Start()
 
-	req.Header.Set("Content-Type", w.FormDataContentType())
-	req.Header.Set("xi-api-key", s.apiKey)
+	go func() {
+		if err := sendAudio(ctx, socket, audio); err != nil && ctx.Err() == nil {
+			log.Printf("stt: sending audio: %v", err)
+			cancel()
+		}
+	}()
 
-	resp, err := s.client.Do(req)
-	if err != nil {
-		return "", fmt.Errorf("req sent: %w", err)
-	}
+	// This goroutine is the only one that writes to events, so it can close it.
+	events := make(chan Event)
+	go func() {
+		defer socket.Close()
+		defer cancel()
+		defer close(events)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case ev, ok := <-incoming:
+				if !ok {
+					return
+				}
+				select {
+				case events <- ev:
+				case <-ctx.Done():
+					return
+				}
+			}
+		}
+	}()
 
-	defer resp.Body.Close()
+	return events, nil
+}
 
-	respBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", fmt.Errorf("reading resp body: %w", err)
+// sendAudio forwards chunks to the socket until audio is closed or ctx is cancelled.
+func sendAudio(ctx context.Context, socket *sttclient.SpeechToTextSocket, audio <-chan []byte) error {
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case chunk, ok := <-audio:
+			if !ok {
+				return nil
+			}
+			err := socket.SendSendAudioChunk(ctx, &types.SendAudioChunk{
+				InputAudioChunk: &types.InputAudioChunk{
+					MessageType: elevenlabs.String("input_audio_chunk"), // the SDK doesn't fill this in
+					AudioBase64: base64.StdEncoding.EncodeToString(chunk),
+				},
+			})
+			if err != nil {
+				return err
+			}
+		}
 	}
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("elevenlabs returned %d: %s", resp.StatusCode, respBody)
-	}
-
-	var res elevenlabsSTTResponse
-	err = json.Unmarshal(respBody, &res)
-	if err != nil {
-		return "", fmt.Errorf("unmarshalling res: %w", err)
-	}
-	return res.Text, nil
 }

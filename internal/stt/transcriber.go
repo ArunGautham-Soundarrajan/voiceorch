@@ -4,6 +4,14 @@ package stt
 
 import "context"
 
+// Event is a transcript update for the current turn.
+type Event struct {
+	Text  string
+	Final bool // false: still speaking, true: the speaker stopped
+}
+
 type Transcriber interface {
-	Transcribe(ctx context.Context, audioStream []byte) (string, error)
+	// Stream transcribes audio until ctx is cancelled or the connection is lost,
+	// then closes the returned channel.
+	Stream(ctx context.Context, audio <-chan []byte) (<-chan Event, error)
 }
