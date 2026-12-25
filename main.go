@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"os/signal"
 	"time"
 
 	"github.com/ArunGautham-Soundarrajan/voiceorch/internal/audio"
@@ -48,7 +49,7 @@ func main() {
 
 	// capturing audio; listening gets its own context so that stopping it
 	// doesn't cancel the agent, TTS and player calls below
-	listenCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	listenCtx, cancel := signal.NotifyContext(ctx, os.Interrupt)
 	defer cancel()
 	log.Println("listening, speak into the mic...")
 	chunk, err := audio.NewMic().Capture(listenCtx)
@@ -62,35 +63,41 @@ func main() {
 		log.Fatalf("transcribing audioStream: %v", err)
 	}
 
-	var finalTranscript string
-	for events := range transcript {
-		log.Printf("you said: %v", events)
-		if events.Final {
-			finalTranscript = events.Text
-			cancel() // stop the mic and STT
-			break    // the turn is over, go answer
+	finalTranscripts := make(chan string, 4)
+	go func() {
+		defer close(finalTranscripts)
+		for events := range transcript {
+			log.Printf("you said: %v", events)
+			if events.Final && events.Text != "" {
+				finalTranscripts <- events.Text
+			}
 		}
-	}
-	if finalTranscript == "" {
-		log.Println("heard nothing, exiting")
-		return
-	}
+	}()
 
 	// asking the agent
-	reply, err := agent.Invoke(ctx, finalTranscript)
+	for finalTranscript := range finalTranscripts {
+		if err := handleTurn(ctx, agent, synth, player, finalTranscript); err != nil {
+			log.Println("turn failed", err)
+		}
+	}
+}
+
+func handleTurn(ctx context.Context, agent llm.Agent, synth tts.Synthesizer, player *audio.Player, text string) error {
+	reply, err := agent.Invoke(ctx, text)
 	if err != nil {
-		log.Fatalf("asking agent: %v", err)
+		return fmt.Errorf("asking agent: %w", err)
 	}
 	log.Printf("agent said: %q", reply)
 
 	// Synthesizing the agent's reply
 	audioStream, err := synth.Synthesize(ctx, reply)
 	if err != nil {
-		log.Fatal(err)
+		return fmt.Errorf("synthesizing: %w", err)
 	}
 
 	// play the audio
 	if err := player.Play(ctx, audioStream); err != nil {
-		log.Fatal(err)
+		return fmt.Errorf("playing audio: %w", err)
 	}
+	return nil
 }

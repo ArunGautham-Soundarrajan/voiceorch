@@ -20,7 +20,7 @@ const (
 
 	// How long you have to be quiet before the turn ends. Lower is snappier,
 	// but too low cuts you off mid-sentence.
-	silenceThresholdSecs = 0.6
+	silenceThresholdSecs = 0.8
 )
 
 type ElevenlabsSTT struct {
