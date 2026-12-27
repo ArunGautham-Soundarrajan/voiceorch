@@ -36,15 +36,14 @@ func main() {
 	// initialise all the services
 	transcriber := stt.NewElevenlabsSTT(key)
 	synth := tts.NewElevenLabsProvider(voiceID, key)
-	agents := llm.NewAdkAgentFactory(agentURL, agentApp, "u_local")
 	player := audio.NewPlayer()
 
 	ctx := context.Background()
 
 	// a fresh session per run so the server never says "already exists"
-	agent, err := agents.NewSession(ctx, fmt.Sprintf("s_%d", time.Now().Unix()))
+	agent, err := llm.NewAgent(ctx, agentURL, agentApp, "u_local", fmt.Sprintf("s_%d", time.Now().Unix()))
 	if err != nil {
-		log.Fatalf("creating agent session: %v", err)
+		log.Fatalf("creating agent: %v", err)
 	}
 
 	// capturing audio; listening gets its own context so that stopping it
