@@ -1,6 +1,7 @@
 package llm
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -19,13 +20,6 @@ type AdkAgent struct {
 	client    *http.Client
 }
 
-type AdkAgentFactory struct {
-	userID  string
-	appName string
-	baseURL string
-	client  *http.Client
-}
-
 type adkPart struct {
 	Text    string `json:"text,omitempty"`
 	Thought bool   `json:"thought,omitempty"` // true for the model's reasoning
@@ -36,31 +30,27 @@ type adkContent struct {
 	Parts []adkPart `json:"parts"`
 }
 
-// adkEvent is one element of the array returned by /run. Only content is needed.
+// adkEvent is one element of the array returned by /run, or one SSE message from /run_sse.
 type adkEvent struct {
-	Content adkContent `json:"content"`
+	Content *adkContent `json:"content"`
+	Partial bool        `json:"partial"`
+	Error   string      `json:"error"`
 }
 
-func NewAdkAgentFactory(baseURL, appName, userID string) *AdkAgentFactory {
-	return &AdkAgentFactory{
-		userID:  userID,
-		appName: appName,
-		baseURL: baseURL,
-		// /run is a plain request/response, so an overall timeout is fine here.
-		client: &http.Client{Timeout: 60 * time.Second},
-	}
-}
+// NewAgent creates a session on the ADK server and returns an agent bound to it.
+func NewAgent(ctx context.Context, baseURL, appName, userID, sessionID string) (*AdkAgent, error) {
+	// /run is a plain request/response, so an overall timeout is fine here.
+	client := &http.Client{Timeout: 60 * time.Second}
 
-func (a *AdkAgentFactory) NewSession(ctx context.Context, sessionID string) (Agent, error) {
-	url := fmt.Sprintf("%s/apps/%s/users/%s/sessions/%s", a.baseURL, a.appName, a.userID, sessionID)
+	url := fmt.Sprintf("%s/apps/%s/users/%s/sessions/%s", baseURL, appName, userID, sessionID)
 	req, err := http.NewRequestWithContext(ctx, "POST", url, nil)
 	if err != nil {
 		return nil, fmt.Errorf("creating request for new session: %w", err)
 	}
 
-	resp, err := a.client.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("requestiong to create a new session: %w", err)
+		return nil, fmt.Errorf("requesting to create a new session: %w", err)
 	}
 
 	defer resp.Body.Close()
@@ -80,14 +70,15 @@ func (a *AdkAgentFactory) NewSession(ctx context.Context, sessionID string) (Age
 	}
 
 	return &AdkAgent{
-		appName:   a.appName,
+		appName:   appName,
 		sessionID: successResp.ID,
 		userID:    successResp.UserID,
-		baseURL:   a.baseURL,
-		client:    a.client,
+		baseURL:   baseURL,
+		client:    client,
 	}, nil
 }
 
+// Invoke sends text to the agent and returns the complete reply.
 func (a *AdkAgent) Invoke(ctx context.Context, text string) (string, error) {
 	body, _ := json.Marshal(map[string]any{
 		"userId":    a.userID,
@@ -126,6 +117,9 @@ func (a *AdkAgent) Invoke(ctx context.Context, text string) (string, error) {
 	// can be tool calls or have no content at all.
 	var reply string
 	for _, ev := range events {
+		if ev.Content == nil {
+			continue
+		}
 		var sb strings.Builder
 		for _, p := range ev.Content.Parts {
 			if p.Thought {
@@ -141,4 +135,75 @@ func (a *AdkAgent) Invoke(ctx context.Context, text string) (string, error) {
 		return "", fmt.Errorf("agent returned no text in %d events", len(events))
 	}
 	return reply, nil
+}
+
+// InvokeSSE sends text to the agent and calls onText with each piece of the
+// reply as it arrives. It returns once the reply is complete.
+func (a *AdkAgent) InvokeSSE(ctx context.Context, text string, onText func(string)) error {
+	body, _ := json.Marshal(map[string]any{
+		"userId":    a.userID,
+		"appName":   a.appName,
+		"sessionId": a.sessionID,
+		"newMessage": adkContent{
+			Role:  "user",
+			Parts: []adkPart{{Text: text}},
+		},
+		"streaming": true,
+	})
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.baseURL+"/run_sse", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := a.client.Do(req)
+	if err != nil {
+		return err
+	}
+
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("agent returned %d: %s", resp.StatusCode, b)
+	}
+
+	sc := bufio.NewScanner(resp.Body)
+	sc.Buffer(make([]byte, 64*1024), 4<<20)
+
+	for sc.Scan() {
+
+		// SSE payloads come prefixed with data: so remove it
+		data, ok := strings.CutPrefix(sc.Text(), "data: ")
+		if !ok {
+			continue
+		}
+
+		var event adkEvent
+		if err := json.Unmarshal([]byte(data), &event); err != nil {
+			return fmt.Errorf("decoding agent response: %w", err)
+		}
+
+		if event.Error != "" {
+			return fmt.Errorf("agent: %s", event.Error)
+		}
+
+		// The final event just contains the entire response, which we don't need
+		// because we have already passed on the partial events as they came.
+		if !event.Partial || event.Content == nil {
+			continue
+		}
+
+		for _, p := range event.Content.Parts {
+			if p.Thought || p.Text == "" {
+				continue
+			}
+			onText(p.Text)
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return fmt.Errorf("reading agent stream: %w", err)
+	}
+	return nil
 }
