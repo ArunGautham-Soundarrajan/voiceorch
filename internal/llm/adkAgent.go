@@ -139,7 +139,7 @@ func (a *AdkAgent) Invoke(ctx context.Context, text string) (string, error) {
 
 // InvokeSSE sends text to the agent and calls onText with each piece of the
 // reply as it arrives. It returns once the reply is complete.
-func (a *AdkAgent) InvokeSSE(ctx context.Context, text string, onText func(string)) error {
+func (a *AdkAgent) InvokeSSE(ctx context.Context, text string, modelResp chan string) error {
 	body, _ := json.Marshal(map[string]any{
 		"userId":    a.userID,
 		"appName":   a.appName,
@@ -191,7 +191,7 @@ func (a *AdkAgent) InvokeSSE(ctx context.Context, text string, onText func(strin
 
 		// The final event just contains the entire response, which we don't need
 		// because we have already passed on the partial events as they came.
-		if !event.Partial || event.Content == nil {
+		if event.Content == nil || !event.Partial {
 			continue
 		}
 
@@ -199,7 +199,7 @@ func (a *AdkAgent) InvokeSSE(ctx context.Context, text string, onText func(strin
 			if p.Thought || p.Text == "" {
 				continue
 			}
-			onText(p.Text)
+			modelResp <- p.Text
 		}
 	}
 	if err := sc.Err(); err != nil {

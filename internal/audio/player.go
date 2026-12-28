@@ -43,9 +43,12 @@ func (p *Player) Play(ctx context.Context, audio io.ReadCloser) error {
 
 	select {
 	case <-done:
-		return nil
+		if err := streamer.Err(); err != nil {
+			return fmt.Errorf("streaming audio: %w", err)
+		}
 	case <-ctx.Done():
 		speaker.Clear()
 		return ctx.Err()
 	}
+	return nil
 }

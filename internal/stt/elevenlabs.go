@@ -20,16 +20,16 @@ const (
 
 	// How long you have to be quiet before the turn ends. Lower is snappier,
 	// but too low cuts you off mid-sentence.
-	silenceThresholdSecs = 1.0
+	silenceThresholdSecs = 0.7
 )
 
 type ElevenlabsSTT struct {
 	client *elevenlabsclient.Client
 }
 
-func NewElevenlabsSTT(apiKey string) *ElevenlabsSTT {
+func NewElevenlabsSTT(client *elevenlabsclient.Client) *ElevenlabsSTT {
 	return &ElevenlabsSTT{
-		client: elevenlabsclient.NewClient(option.WithApiKey(elevenlabs.String(apiKey))),
+		client: client,
 	}
 }
 
@@ -39,6 +39,7 @@ func (s *ElevenlabsSTT) Stream(ctx context.Context, audio <-chan []byte) (<-chan
 		AudioFormat:             elevenlabs.String(audioFormat),
 		CommitStrategy:          types.SpeechToTextRealtimeCommitStrategyVad.Ptr(),
 		VadSilenceThresholdSecs: elevenlabs.Float64(silenceThresholdSecs),
+		LanguageCode:            elevenlabs.String("en"),
 	}, option.WithoutWebSocketReconnect())
 	if err != nil {
 		return nil, fmt.Errorf("connecting to realtime stt: %w", err)

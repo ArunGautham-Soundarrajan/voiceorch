@@ -6,5 +6,5 @@ import (
 )
 
 type Synthesizer interface {
-	Synthesize(ctx context.Context, text string) (io.ReadCloser, error)
+	Synthesize(ctx context.Context, text <-chan string) (io.ReadCloser, error)
 }

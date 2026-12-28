@@ -12,7 +12,11 @@ import (
 	"github.com/ArunGautham-Soundarrajan/voiceorch/internal/llm"
 	"github.com/ArunGautham-Soundarrajan/voiceorch/internal/stt"
 	"github.com/ArunGautham-Soundarrajan/voiceorch/internal/tts"
+	"github.com/elevenlabs/elevenlabs-go"
+	"github.com/elevenlabs/elevenlabs-go/option"
 	"github.com/joho/godotenv"
+
+	elevenlabsclient "github.com/elevenlabs/elevenlabs-go/client"
 )
 
 func main() {
@@ -21,21 +25,23 @@ func main() {
 	}
 
 	key := os.Getenv("VOICE_API_KEY")
-
 	voiceID := os.Getenv("VOICE_ID")
-
+	modelID := os.Getenv("MODEL_ID")
 	agentURL := os.Getenv("AGENT_URL")
+	agentApp := os.Getenv("AGENT_APP")
+
 	if agentURL == "" {
 		agentURL = "http://localhost:8000/api"
 	}
-	agentApp := os.Getenv("AGENT_APP")
-	if agentApp == "" {
-		agentApp = "test_agent"
-	}
+
+	// one elevenlabsclient which can be used for both STT and TTS
+	client := elevenlabsclient.NewClient(
+		option.WithApiKey(elevenlabs.String(key)),
+	)
 
 	// initialise all the services
-	transcriber := stt.NewElevenlabsSTT(key)
-	synth := tts.NewElevenLabsProvider(voiceID, key)
+	transcriber := stt.NewElevenlabsSTT(client)
+	synth := tts.NewElevenlabsTTS(client, voiceID, modelID)
 	player := audio.NewPlayer()
 
 	ctx := context.Background()
@@ -82,21 +88,28 @@ func main() {
 }
 
 func handleTurn(ctx context.Context, agent llm.Agent, synth tts.Synthesizer, player *audio.Player, text string) error {
-	reply, err := agent.Invoke(ctx, text)
-	if err != nil {
-		return fmt.Errorf("asking agent: %w", err)
-	}
-	log.Printf("agent said: %q", reply)
+	modelResp := make(chan string)
+	agentErr := make(chan error, 1)
 
-	// Synthesizing the agent's reply
-	audioStream, err := synth.Synthesize(ctx, reply)
+	go func() {
+		defer close(modelResp) // ends the range loop below
+		agentErr <- agent.InvokeSSE(ctx, text, modelResp)
+	}()
+
+	audioStream, err := synth.Synthesize(ctx, modelResp)
 	if err != nil {
 		return fmt.Errorf("synthesizing: %w", err)
 	}
 
+	defer audioStream.Close()
+
 	// play the audio
 	if err := player.Play(ctx, audioStream); err != nil {
 		return fmt.Errorf("playing audio: %w", err)
+	}
+
+	if err := <-agentErr; err != nil {
+		return fmt.Errorf("asking agent: %w", err)
 	}
 	return nil
 }
