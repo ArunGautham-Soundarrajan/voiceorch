@@ -7,10 +7,25 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"strings"
 	"time"
 )
+
+// fillers are spoken when the agent calls a tool, so the wait isn't silent. Each
+// must end with ". " or "! " for TTS to speak it straight away. Keep them
+// neutral, since they can follow any question.
+var fillers = []string{
+	"Let me check. ",
+	"Hmm, let me look that up. ",
+	"One sec, I'll find out. ",
+	"Okay, let me see. ",
+	"Sure, give me a moment. ",
+	"Let's see what I can find. ",
+	"Alright, looking that up now. ",
+	"Sure, let me find out! ",
+}
 
 type AdkAgent struct {
 	appName   string
@@ -18,11 +33,16 @@ type AdkAgent struct {
 	userID    string
 	baseURL   string
 	client    *http.Client
+
+	lastFiller string
 }
 
 type adkPart struct {
 	Text    string `json:"text,omitempty"`
 	Thought bool   `json:"thought,omitempty"` // true for the model's reasoning
+
+	// Set when the model calls a tool; only its presence matters here.
+	FunctionCall json.RawMessage `json:"functionCall,omitempty"`
 }
 
 type adkContent struct {
@@ -172,6 +192,7 @@ func (a *AdkAgent) InvokeSSE(ctx context.Context, text string, modelResp chan st
 	sc := bufio.NewScanner(resp.Body)
 	sc.Buffer(make([]byte, 64*1024), 4<<20)
 
+	saidFiller := false // once per turn, even if there are several tool calls
 	for sc.Scan() {
 
 		// SSE payloads come prefixed with data: so remove it
@@ -196,6 +217,10 @@ func (a *AdkAgent) InvokeSSE(ctx context.Context, text string, modelResp chan st
 		}
 
 		for _, p := range event.Content.Parts {
+			if len(p.FunctionCall) > 0 && !saidFiller {
+				saidFiller = true
+				modelResp <- a.nextFiller()
+			}
 			if p.Thought || p.Text == "" {
 				continue
 			}
@@ -206,4 +231,14 @@ func (a *AdkAgent) InvokeSSE(ctx context.Context, text string, modelResp chan st
 		return fmt.Errorf("reading agent stream: %w", err)
 	}
 	return nil
+}
+
+// nextFiller picks a random filler, never the same one twice in a row.
+func (a *AdkAgent) nextFiller() string {
+	next := a.lastFiller
+	for next == a.lastFiller {
+		next = fillers[rand.IntN(len(fillers))]
+	}
+	a.lastFiller = next
+	return next
 }

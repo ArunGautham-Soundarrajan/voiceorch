@@ -22,6 +22,10 @@ const (
 	// it anyway if the model isn't sure. Lower is snappier when that happens,
 	// but too low cuts you off mid-sentence.
 	silenceThresholdSecs = 1.2
+
+	// How sure the model must be that you've finished, from 0.7 to 0.95. Lower
+	// replies sooner, but is more likely to cut you off when you pause.
+	endOfTurnThreshold = 0.8
 )
 
 type ElevenlabsSTT struct {
@@ -40,6 +44,7 @@ func (s *ElevenlabsSTT) Stream(ctx context.Context, audio <-chan []byte) (<-chan
 		AudioFormat:             elevenlabs.String(audioFormat),
 		CommitStrategy:          types.SpeechToTextRealtimeCommitStrategyTurnPrediction.Ptr(),
 		VadSilenceThresholdSecs: elevenlabs.Float64(silenceThresholdSecs),
+		EndOfTurnThreshold:      elevenlabs.Float64(endOfTurnThreshold),
 		LanguageCode:            elevenlabs.String("en"),
 	}, option.WithoutWebSocketReconnect())
 	if err != nil {

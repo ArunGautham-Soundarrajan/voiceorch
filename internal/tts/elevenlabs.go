@@ -3,14 +3,16 @@ package tts
 import (
 	"context"
 	"encoding/base64"
+	"fmt"
 	"io"
 	"log"
+	"strings"
 
 	"github.com/elevenlabs/elevenlabs-go"
 	elevenlabsclient "github.com/elevenlabs/elevenlabs-go/client"
 	"github.com/elevenlabs/elevenlabs-go/core"
 	"github.com/elevenlabs/elevenlabs-go/option"
-	"github.com/elevenlabs/elevenlabs-go/texttospeech"
+	"github.com/elevenlabs/elevenlabs-go/texttodialogue"
 	"github.com/elevenlabs/elevenlabs-go/types"
 )
 
@@ -28,11 +30,12 @@ func NewElevenlabsTTS(client *elevenlabsclient.Client, voiceID string, modelID s
 	}
 }
 
+// Synthesize speaks text as it arrives. It uses the text-to-dialogue socket, the
+// only streaming one that accepts v4 models, so modelID must be a v3 or v4 model.
 func (e *ElevenlabsTTS) Synthesize(ctx context.Context, text <-chan string) (io.ReadCloser, error) {
 	ctx, cancel := context.WithCancel(ctx)
-	socket, err := e.client.TextToSpeech.Realtime(
-		ctx, &texttospeech.TextToSpeechConnectRequest{
-			VoiceId:      *elevenlabs.String(e.voiceID),
+	socket, err := e.client.TextToDialogue.Realtime(
+		ctx, &texttodialogue.TextToDialogueConnectRequest{
 			ModelId:      elevenlabs.String(e.modelID),
 			OutputFormat: elevenlabs.String("mp3_44100_128"),
 		}, option.WithoutWebSocketReconnect())
@@ -44,14 +47,19 @@ func (e *ElevenlabsTTS) Synthesize(ctx context.Context, text <-chan string) (io.
 	pr, pw := io.Pipe()
 	done := make(chan struct{})
 
-	socket.OnReceiveMessage(func(message *types.ReceiveMessage) {
-		if output := message.GetAudioOutput(); output != nil {
-			chunk, err := base64.StdEncoding.DecodeString(output.GetAudio())
+	socket.OnReceiveTextToDialogueWebsocketMessage(func(message *types.ReceiveTextToDialogueWebsocketMessage) {
+		switch {
+		case message.AudioChunk != nil && message.AudioChunk.Audio != nil:
+			chunk, err := base64.StdEncoding.DecodeString(*message.AudioChunk.Audio)
 			if err == nil {
 				if _, err := pw.Write(chunk); err != nil {
 					cancel()
 				}
 			}
+		case message.Error != nil:
+			// API errors (bad voice, model, quota...) arrive here, not in OnError.
+			pw.CloseWithError(fmt.Errorf("elevenlabs tts: %s: %s", message.Error.Error, message.Error.Message))
+			cancel()
 		}
 	})
 	socket.OnError(func(err error) {
@@ -63,8 +71,8 @@ func (e *ElevenlabsTTS) Synthesize(ctx context.Context, text <-chan string) (io.
 	})
 	socket.Start()
 
-	send := func(m *types.SendMessage) error {
-		return socket.SendSendMessage(ctx, m)
+	send := func(m *types.TextToDialogueClientMessage) error {
+		return socket.SendTextToDialogueClientMessage(ctx, m)
 	}
 
 	go func() {
@@ -79,8 +87,8 @@ func (e *ElevenlabsTTS) Synthesize(ctx context.Context, text <-chan string) (io.
 		}
 	}()
 	go func() {
-		// InitializeConnection
-		if err := send(&types.SendMessage{InitializeConnection: &types.InitializeConnection{}}); err != nil {
+		// The first message must register the voice.
+		if err := send(&types.TextToDialogueClientMessage{Voices: []string{e.voiceID}}); err != nil {
 			log.Printf("tts init: %v", err)
 			cancel()
 			return
@@ -94,7 +102,7 @@ func (e *ElevenlabsTTS) Synthesize(ctx context.Context, text <-chan string) (io.
 			case chunk, ok := <-text:
 				if !ok {
 					// close the socket as no more text coming
-					if err := send(&types.SendMessage{CloseConnection: &types.CloseConnection{}}); err != nil {
+					if err := send(&types.TextToDialogueClientMessage{CloseSocket: elevenlabs.Bool(true)}); err != nil {
 						log.Printf("tts close: %v", err)
 						pw.CloseWithError(err)
 						cancel()
@@ -102,11 +110,18 @@ func (e *ElevenlabsTTS) Synthesize(ctx context.Context, text <-chan string) (io.
 					return
 				}
 				if chunk == "" {
-					continue // empty text can signal "end of input"
+					continue // nothing to say
 				}
 
 				// Send the Chunk
-				if err := send(&types.SendMessage{SendText: &types.SendText{Text: chunk}}); err != nil {
+				msg := &types.TextToDialogueClientMessage{
+					Inputs: []*types.TextToDialogueClientMessageInputsItem{{Text: chunk, VoiceId: e.voiceID}},
+				}
+				if strings.HasSuffix(chunk, ". ") || strings.HasSuffix(chunk, "! ") {
+					// A finished sentence: speak it now instead of waiting for more text.
+					msg.Flush = elevenlabs.Bool(true)
+				}
+				if err := send(msg); err != nil {
 					log.Printf("tts send: %v", err)
 
 					pw.CloseWithError(err)
