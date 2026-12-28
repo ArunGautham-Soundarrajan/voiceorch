@@ -18,9 +18,10 @@ import (
 const (
 	audioFormat = "pcm_16000" // must match the mic: 16kHz, 16-bit, mono
 
-	// How long you have to be quiet before the turn ends. Lower is snappier,
+	// The model predicts when you've finished your turn. This much silence ends
+	// it anyway if the model isn't sure. Lower is snappier when that happens,
 	// but too low cuts you off mid-sentence.
-	silenceThresholdSecs = 0.7
+	silenceThresholdSecs = 1.2
 )
 
 type ElevenlabsSTT struct {
@@ -35,9 +36,9 @@ func NewElevenlabsSTT(client *elevenlabsclient.Client) *ElevenlabsSTT {
 
 func (s *ElevenlabsSTT) Stream(ctx context.Context, audio <-chan []byte) (<-chan Event, error) {
 	socket, err := s.client.SpeechToText.Realtime(ctx, &sttclient.SpeechToTextConnectRequest{
-		ModelId:                 types.SpeechToTextRealtimeModelIdScribeV2Realtime,
+		ModelId:                 types.SpeechToTextRealtimeModelIdScribeV3Live,
 		AudioFormat:             elevenlabs.String(audioFormat),
-		CommitStrategy:          types.SpeechToTextRealtimeCommitStrategyVad.Ptr(),
+		CommitStrategy:          types.SpeechToTextRealtimeCommitStrategyTurnPrediction.Ptr(),
 		VadSilenceThresholdSecs: elevenlabs.Float64(silenceThresholdSecs),
 		LanguageCode:            elevenlabs.String("en"),
 	}, option.WithoutWebSocketReconnect())
