@@ -2,10 +2,12 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
 	"os/signal"
+	"sync"
 	"time"
 
 	"github.com/ArunGautham-Soundarrajan/voiceorch/internal/audio"
@@ -18,6 +20,11 @@ import (
 
 	elevenlabsclient "github.com/elevenlabs/elevenlabs-go/client"
 )
+
+type bargeIn struct {
+	cancel context.CancelFunc
+	done   chan struct{}
+}
 
 func main() {
 	if err := godotenv.Load(); err != nil {
@@ -56,6 +63,7 @@ func main() {
 	// doesn't cancel the agent, TTS and player calls below
 	listenCtx, cancel := signal.NotifyContext(ctx, os.Interrupt)
 	defer cancel()
+
 	log.Println("listening, speak into the mic...")
 	chunk, err := audio.NewMic().Capture(listenCtx)
 	if err != nil {
@@ -68,11 +76,25 @@ func main() {
 		log.Fatalf("transcribing audioStream: %v", err)
 	}
 
+	// declare a context cancel function
+	var mu sync.Mutex
+	cancelTurn := context.CancelFunc(func() {})
+
 	finalTranscripts := make(chan string, 4)
 	go func() {
 		defer close(finalTranscripts)
 		for events := range transcript {
 			log.Printf("you said: %v", events)
+
+			// Cancel the context as we don't want to process the previous request
+			// if the user barges in
+			// TODO: Smartly completely the agent calls even when barge in as the user might
+			// be just agreeing to the fillers.
+			if events.Text != "" {
+				mu.Lock()
+				cancelTurn()
+				mu.Unlock()
+			}
 			if events.Final && events.Text != "" {
 				finalTranscripts <- events.Text
 			}
@@ -81,7 +103,19 @@ func main() {
 
 	// asking the agent
 	for finalTranscript := range finalTranscripts {
-		if err := handleTurn(ctx, agent, synth, player, finalTranscript); err != nil {
+
+		// create a new context for every turn as we can't cancel the already cancelled context.
+		turnCtx, c := context.WithCancel(ctx)
+
+		// assign the context with func the cancel function
+		mu.Lock()
+		cancelTurn = c
+		mu.Unlock()
+
+		err := handleTurn(turnCtx, agent, synth, player, finalTranscript)
+		c() // free the context once the turn is over
+
+		if err != nil && !errors.Is(err, context.Canceled) {
 			log.Println("turn failed", err)
 		}
 	}
@@ -102,8 +136,10 @@ func handleTurn(ctx context.Context, agent llm.Agent, synth tts.Synthesizer, pla
 	}
 
 	defer audioStream.Close()
-
 	// play the audio
+	// TODO: Capture how many sentences or words where spoken when barge in.
+	// Remove them from session memory in the agent or Attach that to the model input.
+	// could potentially use this https://elevenlabs.io/docs/api-reference/text-to-dialogue/ttd-websocket#request.query.sync_alignment
 	if err := player.Play(ctx, audioStream); err != nil {
 		return fmt.Errorf("playing audio: %w", err)
 	}

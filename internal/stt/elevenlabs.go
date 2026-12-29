@@ -21,11 +21,11 @@ const (
 	// The model predicts when you've finished your turn. This much silence ends
 	// it anyway if the model isn't sure. Lower is snappier when that happens,
 	// but too low cuts you off mid-sentence.
-	silenceThresholdSecs = 1.2
+	silenceThresholdSecs = 1.0
 
 	// How sure the model must be that you've finished, from 0.7 to 0.95. Lower
 	// replies sooner, but is more likely to cut you off when you pause.
-	endOfTurnThreshold = 0.8
+	endOfTurnThreshold = 0.9
 )
 
 type ElevenlabsSTT struct {
