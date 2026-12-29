@@ -112,6 +112,10 @@ func main() {
 		cancelTurn = c
 		mu.Unlock()
 
+		// add the times stamp here rather than a tool, cause tool calls add latency.
+		// works for now, change later
+		now := time.Now().Format("Mon 2 Jan 2006, 15:04 MST")
+		finalTranscript = fmt.Sprintf("[%s] %s", now, finalTranscript)
 		err := handleTurn(turnCtx, agent, synth, player, finalTranscript)
 		c() // free the context once the turn is over
 
